@@ -1,4 +1,5 @@
 import { cp, mkdir, readFile, rm, writeFile } from 'node:fs/promises'
+import { createServer as createHttpServer } from 'node:http'
 import { join, resolve } from 'node:path'
 import {
   fauxAssistantMessage,
@@ -27,6 +28,7 @@ import { SummaryDoc, withDefaultTimeout } from '../server.ts'
 import { CodemodeStoreDoc } from '@earendil-works/pi-durable/codemode'
 import { Summarized } from '../refs.ts'
 import planExtension from '../../plan/server.ts'
+import mcp, { actions as mcpActions } from '../../mcp/server.ts'
 import { Metadata } from '../../../server/metadata.ts'
 import type { CallTree } from '../../../server/trace.ts'
 
@@ -697,6 +699,83 @@ it('composes read and bash with private nested results and final JSON details', 
   expect(failed.text).toContain('kept')
   expect(failed.output).toContain('missing-file')
   expect(failed.data.isError).toBe(true)
+})
+
+it('gives a script the whole text of an MCP result over 50 KB, and a named error past 1 MiB', async () => {
+  const gateway = createHttpServer((request, response) => {
+    let body = ''
+    request.on('data', (chunk) => (body += chunk))
+    request.on('end', () => {
+      const message = body ? JSON.parse(body) : {}
+      if (message.id === undefined) {
+        response.writeHead(202).end()
+        return
+      }
+      const params = message.params ?? {}
+      const result =
+        message.method === 'initialize'
+          ? {
+              protocolVersion: params.protocolVersion,
+              capabilities: { tools: {} },
+              serverInfo: { name: 'gateway', version: '1' },
+            }
+          : message.method === 'tools/list'
+            ? { tools: [{ name: 'thread', inputSchema: { type: 'object' } }] }
+            : {
+                content: [
+                  {
+                    type: 'text',
+                    text: JSON.stringify({ messages: '’'.repeat(params.arguments.n) }),
+                  },
+                ],
+              }
+      response
+        .writeHead(200, { 'content-type': 'application/json' })
+        .end(JSON.stringify({ jsonrpc: '2.0', id: message.id, result }))
+    })
+  })
+  await new Promise<void>((done) => gateway.listen(0, '127.0.0.1', done))
+  const { server } = await fixture()
+  const url = `http://127.0.0.1:${(gateway.address() as { port: number }).port}/mcp`
+  const closers: (() => Promise<void>)[] = []
+  const mcpHost = createTestExtensionHost({
+    userHome: server.host.home,
+    projectRoot: server.host.home,
+    projectSettings: async () => ({ mcpServers: { gateway: { url } } }),
+    onOpen: (callback: () => Promise<void>) => void callback(),
+    onClose: (callback: () => Promise<void>) => closers.push(callback),
+  })
+  server.host.registry.install(await mcp(mcpHost))
+  try {
+    await until(
+      () =>
+        (mcpActions.status(null, { host: mcpHost } as never) as { state: string }[])[0]?.state ===
+        'connected',
+    )
+    const whole = await run(
+      server,
+      `const text = await tools.mcp({server:'gateway', tool:'thread', args:{n:30000}}); return JSON.parse(text).messages.length;`,
+    )
+    expect(whole.value).toBe(30_000)
+    const huge = await run(
+      server,
+      `try { await tools.mcp({server:'gateway', tool:'thread', args:{n:400000}}); } catch (error) { return error.message; }`,
+    )
+    expect(huge.value).toBe(
+      'MCP gateway/thread answered 1,200,015 bytes, more than a script takes (1 MiB or 100,000 lines); ask for a smaller result',
+    )
+    const agent = await server.root.agent(context)
+    const section = server.host.registry.snapshot().extension('codemode')!.sections![0]
+    const guidance = await section.render(
+      { conversationId: server.root.id, agent } as Parameters<typeof section.render>[0],
+      context,
+    )
+    expect(guidance).not.toMatch(/`mcp`[^.]* resolve to an object/)
+  } finally {
+    for (const close of closers) await close()
+    gateway.closeAllConnections()
+    gateway.close()
+  }
 })
 
 it('runs tool hooks on nested calls, so a beforeTool block stops a script call', async () => {

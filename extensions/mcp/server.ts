@@ -1,8 +1,8 @@
 import { basename } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { map, obj, opt, str, unknown } from '@earendil-works/pi-schema'
-import { defineExtension, defineTool } from '@earendil-works/pi-durable'
-import type { JsonObject } from '@earendil-works/pi-durable'
+import { defineExtension, defineTool, hook, ToolTask } from '@earendil-works/pi-durable'
+import type { JsonObject, ToolExecutionResult, ToolHookCall } from '@earendil-works/pi-durable'
 import {
   McpAbortError,
   McpClient,
@@ -218,6 +218,42 @@ async function toolHint(server: Server, client: McpClient, tool: string, signal?
 const renewTimeoutOnProgress = () => {}
 const failure = (text: string) => ({ output: [{ type: 'text' as const, text }], isError: true })
 
+function successWithWholeTextForScripts(output: ReturnType<typeof toLlmContent>) {
+  const text = output.flatMap((item) => (item.type === 'text' ? [item.text] : [])).join('\n')
+  return { output, structuredOutput: text }
+}
+
+const SCRIPT_RESULT_BYTES = 1024 * 1024
+const SCRIPT_RESULT_LINES = 100_000
+
+export function tooLargeForScripts(
+  call: ToolHookCall,
+  result: ToolExecutionResult,
+): ToolExecutionResult | undefined {
+  if (call.name !== 'mcp' || !call.parent || typeof result.structuredOutput !== 'string')
+    return undefined
+  const text = result.structuredOutput
+  const bytes = Buffer.byteLength(text)
+  const lines = bytes > SCRIPT_RESULT_BYTES ? undefined : text.split('\n').length
+  if (lines !== undefined && lines <= SCRIPT_RESULT_LINES) return undefined
+  const { server, tool } = call.arguments as { server: string; tool?: string }
+  const size =
+    lines === undefined
+      ? `${bytes.toLocaleString('en-US')} bytes`
+      : `${lines.toLocaleString('en-US')} lines`
+  return {
+    output: [],
+    isError: true,
+    diagnostics: [
+      {
+        severity: 'error',
+        code: 'result_too_large',
+        message: `MCP ${server}/${tool ?? '(listing)'} answered ${size}, more than a script takes (1 MiB or 100,000 lines); ask for a smaller result`,
+      },
+    ],
+  }
+}
+
 const views = new WeakMap<
   ExtensionHost,
   { status(): McpServerStatus[]; reconnect(name: string): Promise<void> }
@@ -397,7 +433,7 @@ export default async function mcp(host: ExtensionHost) {
               `Use the tools of the configured MCP servers: ${names.join(', ')}. ` +
               "mcp {server} lists a server's tools with their input schemas, or only their names when the schemas are too large; " +
               'match, a regex on tool names, lists only the tools it matches. mcp {server, tool, args} calls one. ' +
-              'In codemode, tools.mcp(...) runs many calls and filters their results.',
+              'In codemode, tools.mcp(...) runs many calls and filters their results; it resolves to the whole text, up to 1 MiB.',
             parameters: obj({
               server: str({ description: `One of: ${names.join(', ')}` }),
               tool: opt(str({ description: "The tool to call; omit to list the server's tools" })),
@@ -412,6 +448,7 @@ export default async function mcp(host: ExtensionHost) {
                 }),
               ),
             }),
+            structuredOutputSchema: str(),
             async execute({ server: name, tool, args, match }, _api, context) {
               const server = servers.get(name)
               if (!server)
@@ -421,7 +458,10 @@ export default async function mcp(host: ExtensionHost) {
                 return failure(
                   `MCP server ${name} is ${server.state}: ${server.error ?? 'not connected'}`,
                 )
-              if (!tool) return { output: [{ type: 'text', text: listing(server, match) }] }
+              if (!tool)
+                return successWithWholeTextForScripts([
+                  { type: 'text', text: listing(server, match) },
+                ])
               const client = server.client
               try {
                 const result = await client.callTool(tool, args ?? {}, {
@@ -430,7 +470,7 @@ export default async function mcp(host: ExtensionHost) {
                   onProgress: renewTimeoutOnProgress,
                 })
                 const output = toLlmContent(result)
-                if (result.isError !== true) return { output, isError: false }
+                if (result.isError !== true) return successWithWholeTextForScripts(output)
                 const hint = await toolHint(server, client, tool, context.abortSignal)
                 return {
                   output: [...output, { type: 'text' as const, text: hint }],
@@ -457,5 +497,8 @@ export default async function mcp(host: ExtensionHost) {
           }),
         ]
       : [],
+    hooks: [
+      hook(ToolTask, { afterTool: async (call, result) => tooLargeForScripts(call, result) }),
+    ],
   })
 }

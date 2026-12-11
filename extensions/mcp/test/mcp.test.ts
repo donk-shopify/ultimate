@@ -2,7 +2,7 @@ import { createServer } from 'node:http'
 import { mkdir, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { afterEach, expect, it } from 'vitest'
-import mcp, { actions, secrets } from '../server.ts'
+import mcp, { actions, secrets, tooLargeForScripts } from '../server.ts'
 import { actions as secretActions } from '../../secrets/server.ts'
 import { writeSecret } from '../../secrets/store.ts'
 import type { McpServerStatus } from '../refs.ts'
@@ -159,8 +159,13 @@ it('connects configured servers, lists and calls their tools, and isolates a fai
   expect(JSON.stringify(await run({ server: 'echo' }))).toContain('echo: Says it back')
   expect(await run({ server: 'echo', tool: 'echo', args: { text: 'hi' } })).toEqual({
     output: [{ type: 'text', text: 'echo: hi' }],
-    isError: false,
+    structuredOutput: 'echo: hi',
   })
+  const large = JSON.stringify({ messages: 'x'.repeat(200_000) })
+  const whole = await run({ server: 'echo', tool: 'echo', args: { text: large } })
+  expect(JSON.parse((whole.structuredOutput as string).slice('echo: '.length))).toEqual(
+    JSON.parse(large),
+  )
   const refused = await run({ server: 'echo', tool: 'echo', args: {} })
   expect(refused).toMatchObject({ isError: true })
   expect(JSON.stringify(refused)).toContain('echo input: {\\"type\\":\\"object\\"')
@@ -173,7 +178,7 @@ it('connects configured servers, lists and calls their tools, and isolates a fai
     isError: true,
   })
   expect(await run({ server: 'echo', tool: 'echo', args: { text: 'hi' } })).toMatchObject({
-    isError: false,
+    structuredOutput: 'echo: hi',
   })
   expect(initializes).toBe(connections)
   expect(await run({ server: 'locked', tool: 'echo' })).toMatchObject({
@@ -236,6 +241,39 @@ it('lists a server too large for one tool result by name, and gives the schemas 
   const short = await text({ server: 'short' })
   expect(short).toContain('\nshort_699')
   expect(short).not.toContain('input:')
+})
+
+it('fails a script call whose result is over 1 MiB or 100,000 lines with a named error, and leaves the model its cut', () => {
+  const parent = { taskId: 7 as never, callId: 'c1' }
+  const call = (nested: boolean) => ({
+    id: 'c2',
+    type: 'toolCall' as const,
+    name: 'mcp',
+    arguments: { server: 'tool-gateway', tool: 'slack_read_thread' },
+    ...(nested ? { parent } : {}),
+  })
+  const result = (text: string) => ({
+    output: [{ type: 'text' as const, text }],
+    structuredOutput: text,
+  })
+  const tooLarge = {
+    output: [],
+    isError: true,
+    diagnostics: [
+      {
+        severity: 'error',
+        code: 'result_too_large',
+        message: expect.stringMatching(
+          /^MCP tool-gateway\/slack_read_thread answered .* more than a script takes \(1 MiB or 100,000 lines\); ask for a smaller result$/,
+        ),
+      },
+    ],
+  }
+  expect(tooLargeForScripts(call(true), result('x'.repeat(1024 * 1024)))).toBeUndefined()
+  expect(tooLargeForScripts(call(true), result('x'.repeat(1024 * 1024 + 1)))).toEqual(tooLarge)
+  expect(tooLargeForScripts(call(true), result('\n'.repeat(99_999)))).toBeUndefined()
+  expect(tooLargeForScripts(call(true), result('\n'.repeat(100_000)))).toEqual(tooLarge)
+  expect(tooLargeForScripts(call(false), result('x'.repeat(2 * 1024 * 1024)))).toBeUndefined()
 })
 
 it("answers a guessed tool name with the server's real names", async () => {

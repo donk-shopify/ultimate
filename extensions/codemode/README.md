@@ -8,8 +8,10 @@ each nested call is its own `pi.tool` task owned by the script's call, runs the 
 rejects the call), streams into `pi.live.nestedTools` and stays out of the transcript. A tool with a
 `structuredOutputSchema` resolves to its `structuredOutput`, also on an error result that carries one (`tools.bash`
 resolves to `{ output, truncated, exitCode, fullOutputPath? }` and does not reject on a nonzero exit); others resolve
-to their text. The `codemode` prompt section declares only the tools a script has that the agent lacks at top level
-(the script-only `action` and `tell`) and says in one line that every other top-level tool is `tools.<name>(same args)`,
+to their text as the harness cut it for the model, at 50 KB. `tools.mcp` declares a string schema, so it resolves to
+the whole text, up to 1 MiB, and the prompt counts it with the tools that resolve to text. The `codemode` prompt
+section declares only the tools a script has that the agent lacks at top level (the script-only `action` and `tell`)
+and says in one line that every other top-level tool is `tools.<name>(same args)`,
 naming the model-only ones (`callers: ['model']`, such as `restart`, `write` and `edit`) that scripts cannot call.
 
 - **Journaled replay.** The tool is `replay: 'safe'`: Pi journals every nested call's and global's result, and a script

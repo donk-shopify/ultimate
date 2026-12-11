@@ -674,6 +674,7 @@ export default function codemode(host: ExtensionHost) {
             (tool) =>
               inScripts.has(tool.name) &&
               tool.structuredOutputSchema &&
+              (tool.structuredOutputSchema as { type?: unknown }).type !== 'string' &&
               tool.name !== 'bash' &&
               tool.name !== 'read',
           )
